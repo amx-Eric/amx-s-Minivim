@@ -1,0 +1,12 @@
+# 原 worktree 指针备份
+/.git.worktree-backup
+
+# 编译产物
+/build/
+/code
+*.o
+
+# 运行测试时的临时文件
+/save1
+/save2
+/src/output/
