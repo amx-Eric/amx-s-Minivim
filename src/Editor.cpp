@@ -186,7 +186,7 @@ void Editor::RefreshScreen() {
 }
 
 void Editor::ProcessKey(KeyEvent key, bool capture_enabled) {
-    if (key.IsControl('q')) {
+    if (key.IsControl('q') && mode_ != Mode::Search) {
         running_ = false;
         return;
     }
@@ -2437,7 +2437,7 @@ void Editor::HandleCommandLine(KeyEvent key) {
         ExecuteCommandLine();
         return;
     }
-    if (key.code_ == KeyCode::Backspace) {
+    if (key.code_ == KeyCode::Backspace || key.code_ == KeyCode::Delete) {
         if (!command_.empty()) {
             command_.pop_back();
         }
@@ -2641,6 +2641,12 @@ void Editor::HandleSearch(KeyEvent key) {
     }
     if (key.code_ == KeyCode::Enter) {
         FinalizeSearch();
+        return;
+    }
+    if (key.code_ == KeyCode::Backspace) {
+        if (!search_input_.empty()) {
+            search_input_.pop_back();
+        }
         return;
     }
     if (key.code_ == KeyCode::Character) {
