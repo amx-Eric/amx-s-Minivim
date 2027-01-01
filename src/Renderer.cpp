@@ -1,16 +1,17 @@
 #include "Renderer.hpp"
+
+#include <algorithm>
+#include <cstddef>
+#include <utility>
+#include <vector>
+
 #include "TextLayout.hpp"
 
 namespace sjtu {
 
-//我们在Render中保留了所有需要用到控制序列的部分逻辑,你不应该修改它们.
-//啥是控制序列?它们是嵌入在文本流中的“指令”,告诉终端执行特定操作(比如移动光标、改变文字颜色、清屏或清除行内容).   
 namespace {
 
 void AppendClearedLine(std::string& frame, std::string_view contents, std::size_t width, bool newline) {
-    //追加不超过width列的显示内容,再用ESC[K清除这一行余下的旧内容
-    //需要换行时同时输出回车和换行,因为raw模式关闭了终端的自动输出转换
-    //你在生成帧的时候生成每一行都应该调用这个函数
     frame.append(contents.substr(0, width));
     frame += "\x1b[K";
     if (newline) {
@@ -19,68 +20,208 @@ void AppendClearedLine(std::string& frame, std::string_view contents, std::size_
 }
 
 std::string CursorSequence(std::size_t row, std::size_t column) {
-    //生成定位光标的ANSI转义序列,这里接收的行列都从1开始
     return "\x1b[" + std::to_string(row) + ';' + std::to_string(column) + 'H';
+}
+
+std::string PadLeft(const std::string& value, size_t width) {
+    if (value.size() >= width) {
+        if (value.size() > width) {
+            return value.substr(value.size() - width);
+        }
+        return value;
+    }
+    return std::string(width - value.size(), ' ') + value;
+}
+
+std::string PadRight(const std::string& value, size_t width) {
+    if (value.size() >= width) {
+        if (value.size() > width) {
+            return value.substr(value.size() - width);
+        }
+        return value;
+    }
+    return value + std::string(width - value.size(), ' ');
+}
+
+std::string BuildGutter(size_t file_row, size_t line_count, size_t gutter_width, bool show_number,
+                        bool show_relativenumber, size_t cursor_row) {
+    if (gutter_width == 0) {
+        return std::string();
+    }
+    if (file_row >= line_count) {
+        return std::string(gutter_width, ' ');
+    }
+    size_t field_width = gutter_width - 1;
+    std::string field;
+    if (show_number && show_relativenumber) {
+        if (file_row == cursor_row) {
+            field = PadRight(std::to_string(file_row + 1), field_width);
+        } else {
+            size_t difference = file_row > cursor_row ? file_row - cursor_row : cursor_row - file_row;
+            field = PadLeft(std::to_string(difference), field_width);
+        }
+    } else if (show_number) {
+        field = PadLeft(std::to_string(file_row + 1), field_width);
+    } else {
+        if (file_row == cursor_row) {
+            field = PadLeft("0", field_width);
+        } else {
+            size_t difference = file_row > cursor_row ? file_row - cursor_row : cursor_row - file_row;
+            field = PadLeft(std::to_string(difference), field_width);
+        }
+    }
+    return field + " ";
+}
+
+std::string BuildHighlightedText(const std::string& expanded, const std::vector<std::pair<size_t, size_t>>& intervals,
+                                 size_t left, size_t width) {
+    size_t visible_end = std::min(expanded.size(), left + width);
+    if (left >= visible_end) {
+        return std::string();
+    }
+    std::string out;
+    size_t current = left;
+    for (const auto& interval : intervals) {
+        size_t start = std::max(interval.first, left);
+        size_t end = std::min(interval.second, visible_end);
+        if (end <= start) {
+            continue;
+        }
+        if (start > current) {
+            out.append(expanded, current, start - current);
+            current = start;
+        }
+        if (start < current) {
+            start = current;
+        }
+        if (end <= current) {
+            continue;
+        }
+        out += "\x1b[30;47m";
+        out.append(expanded, current, end - current);
+        out += "\x1b[0m";
+        current = end;
+    }
+    if (current < visible_end) {
+        out.append(expanded, current, visible_end - current);
+    }
+    return out;
 }
 
 }
 
 std::string Renderer::Render(const Buffer& buffer, const Window& window, const RenderState& state) const {
-    //1. 隐藏光标并回到屏幕左上角,开始拼接新的一帧(一帧就是一个长string)
-    //2. 按视口逐行取Buffer内容,展开Tab后再横向截取;超出文件的行显示~
-    //3. 绘制底部一行,优先显示命令行,其次是提示信息,最后是Insert模式标记
-    //4. 根据当前模式计算光标的屏幕位置,追加定位序列并重新显示光标
-    //你应该区分我们的Cursor光标(它代表当前用户在修改文件的哪个位置)和终端显示的白色亮条,白色亮条在屏幕中的位置是由光标位置和视口位置计算的
-    auto& viewport = window.GetViewport();
-    auto width = std::max<std::size_t>(viewport.columns_, 1);
+    const auto& viewport = window.GetViewport();
+    size_t width = std::max<std::size_t>(viewport.columns_, 1);
+    size_t line_count = buffer.GetLineCount();
+    size_t gutter_width = ComputeGutterWidth(line_count, viewport.rows_, state.show_number_, state.show_relativenumber_);
+    size_t text_width = (gutter_width < width) ? (width - gutter_width) : 1;
+    bool visual_mode = state.mode_ == Mode::Visual || state.mode_ == Mode::VisualLine;
+    const Position& cursor = window.GetCursor();
 
     std::string frame;
-    frame.reserve((viewport.rows_ + 1) * (width + 8));
+    frame.reserve((viewport.rows_ + 1) * (width + 16));
     frame += "\x1b[?25l";
     frame += "\x1b[H";
 
-    for (std::size_t screen_row = 0; screen_row < viewport.rows_; ++screen_row) {
-        //这里是提示2中的部分
-        std::size_t buffer_row = viewport.top_ + screen_row;
-        std::string line = "";
-        if (buffer_row < buffer.GetLineCount()){
-            std::string_view buffer_line = buffer.GetLineAt(buffer_row);
-            std::string expanded_line = ExpandForDisplay(buffer_line);
-            if (viewport.left_ < expanded_line.size()) {
-                line = expanded_line.substr(viewport.left_);
+    for (size_t screen_row = 0; screen_row < viewport.rows_; ++screen_row) {
+        size_t buffer_row = viewport.top_ + screen_row;
+        std::string gutter = BuildGutter(buffer_row, line_count, gutter_width, state.show_number_,
+                                         state.show_relativenumber_, cursor.row_);
+        size_t visible_gutter = std::min(gutter.size(), width);
+        frame.append(gutter, 0, visible_gutter);
+        if (gutter_width < width) {
+            if (buffer_row < line_count) {
+                std::string_view buffer_line = buffer.GetLineAt(buffer_row);
+                std::string expanded = ExpandForDisplay(buffer_line);
+                std::vector<std::pair<size_t, size_t>> intervals;
+                if (visual_mode && state.has_visual_anchor_) {
+                    if (state.mode_ == Mode::VisualLine) {
+                        size_t low = std::min(state.visual_anchor_.row_, cursor.row_);
+                        size_t high = std::max(state.visual_anchor_.row_, cursor.row_);
+                        if (buffer_row >= low && buffer_row <= high && !expanded.empty()) {
+                            intervals.push_back({0, expanded.size()});
+                        }
+                    } else {
+                        Position first = state.visual_anchor_;
+                        Position last = cursor;
+                        if (PositionLess(last, first)) {
+                            std::swap(first, last);
+                        }
+                        if (buffer_row >= first.row_ && buffer_row <= last.row_) {
+                            size_t start_col = (buffer_row == first.row_) ? first.column_ : 0;
+                            size_t end_exclusive;
+                            if (buffer_row == last.row_) {
+                                if (last.column_ < buffer_line.size()) {
+                                    end_exclusive = last.column_ + 1;
+                                } else {
+                                    end_exclusive = buffer_line.size();
+                                }
+                            } else {
+                                end_exclusive = buffer_line.size();
+                            }
+                            start_col = std::min(start_col, buffer_line.size());
+                            end_exclusive = std::min(end_exclusive, buffer_line.size());
+                            if (end_exclusive > start_col) {
+                                size_t start_render = BufferColumnToRenderColumn(buffer_line, start_col);
+                                size_t end_render = BufferColumnToRenderColumn(buffer_line, end_exclusive);
+                                intervals.push_back({start_render, end_render});
+                            }
+                        }
+                    }
+                }
+                if (!intervals.empty()) {
+                    frame += BuildHighlightedText(expanded, intervals, viewport.left_, text_width);
+                    frame += "\x1b[K";
+                } else {
+                    std::string visible;
+                    if (viewport.left_ < expanded.size()) {
+                        visible = expanded.substr(viewport.left_, text_width);
+                    }
+                    frame.append(visible);
+                    frame += "\x1b[K";
+                }
+            } else {
+                std::string tilde = "~";
+                frame.append(tilde.substr(0, text_width));
+                frame += "\x1b[K";
             }
         }
-        else{
-            line = "~";
-        }
-        AppendClearedLine(frame, line, width, true);
+        frame += "\r\n";
     }
 
     std::string bottom;
     if (state.mode_ == Mode::CommandLine) {
         bottom = ":" + state.command_;
+    } else if (state.mode_ == Mode::Search) {
+        bottom = std::string(1, state.search_leader_) + state.search_input_;
     } else if (!state.message_.empty()) {
         bottom = state.message_;
     } else if (state.mode_ == Mode::Insert) {
         bottom = "-- INSERT --";
+    } else if (state.mode_ == Mode::Visual) {
+        bottom = "-- VISUAL --";
+    } else if (state.mode_ == Mode::VisualLine) {
+        bottom = "-- VISUAL LINE --";
     }
     AppendClearedLine(frame, bottom, width, false);
-    //这里是提示3中的部分
-    //我们只会在CommandMode的时候检查一下底部的命令内容,在NormalMode不会看底部,所以message你可以随意写
 
-    std::size_t cursor_row{0};
-    std::size_t cursor_column{0};
-
+    size_t cursor_row = 0;
+    size_t cursor_column = 0;
     if (state.mode_ == Mode::CommandLine) {
         cursor_row = viewport.rows_ + 1;
         cursor_column = 2 + state.command_.size();
+    } else if (state.mode_ == Mode::Search) {
+        cursor_row = viewport.rows_ + 1;
+        cursor_column = 2 + state.search_input_.size();
     } else {
-        const auto& cursor = window.GetCursor();
         cursor_row = cursor.row_ - viewport.top_ + 1;
-        std::string line = buffer.GetLineAt(cursor.row_);
+        const auto& line = buffer.GetLineAt(cursor.row_);
         size_t render_column = BufferColumnToRenderColumn(line, cursor.column_);
-        cursor_column = render_column - viewport.left_ + 1;
+        size_t visible_column = (render_column >= viewport.left_) ? (render_column - viewport.left_) : 0;
+        cursor_column = gutter_width + visible_column + 1;
     }
+    cursor_column = std::min(cursor_column, width);
 
     frame += CursorSequence(cursor_row, cursor_column);
     frame += "\x1b[?25h";
@@ -88,8 +229,6 @@ std::string Renderer::Render(const Buffer& buffer, const Window& window, const R
 }
 
 std::string Renderer::ExpandForDisplay(std::string_view line) {
-    //从左到右扫描buffer中一整行的实际内容,并扩展到render应该输出的视图
-    //你应该在Render中调用这个函数,并把函数返回的结果按照视口剪切用于Render的某些行
     std::string result;
     size_t current_col = 0;
     for (char c : line) {
@@ -103,7 +242,7 @@ std::string Renderer::ExpandForDisplay(std::string_view line) {
             current_col++;
         }
     }
-    
     return result;
 }
-} // namespace sjtu
+
+}

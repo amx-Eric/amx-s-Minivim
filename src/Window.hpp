@@ -1,42 +1,50 @@
-/*
-Window.hpp
-Window保存光标位置和正文的可见区域,根据Buffer的行数和行长限制移动范围.
-移动只改变光标和视口,文件内容的修改由Buffer完成.
-*/
 #ifndef MINIVIM_WINDOW_HPP
 #define MINIVIM_WINDOW_HPP
+
+#include <cstddef>
 
 #include "Buffer.hpp"
 #include "Types.hpp"
 
-
 namespace sjtu {
 
 class Window {
-
 public:
-    void Resize(ScreenSize terminal_size);
-
+    void Resize(ScreenSize size);
     void ApplyMotion(const Buffer& buffer, Motion motion);
-
     void EnsureCursorVisible(const Buffer& buffer);
-
-    //allow_line_end为true时允许停在最后一个字符之后,供插入模式使用
     void SetCursor(const Buffer& buffer, Position position, bool allow_line_end);
-    const Position& GetCursor() const ;
-    const Viewport& GetViewport() const ;
+    void SetCursorKeepColumn(const Buffer& buffer, Position position, bool allow_line_end);
+    void SetCursorAndDesired(const Buffer& buffer, Position position, size_t desired_column, bool allow_line_end);
 
-private:
+    const Position& GetCursor() const;
+    const Viewport& GetViewport() const;
+
+    void SetGutterWidth(size_t width);
+    size_t GetGutterWidth() const;
+    size_t TextColumns() const;
+
+    size_t GetDesiredColumn() const;
+    void SetDesiredColumn(size_t desired_column);
+
+    Position ClampPosition(const Buffer& buffer, Position position, bool allow_line_end) const;
+    size_t ColumnFromDesired(const Buffer& buffer, size_t row) const;
+
     void MoveLeft(const Buffer& buffer, size_t count);
     void MoveRight(const Buffer& buffer, size_t count);
-    void MoveUp(const Buffer& buffer, size_t count);
-    void MoveDown(const Buffer& buffer, size_t count);
+    bool MoveUp(const Buffer& buffer, size_t count);
+    bool MoveDown(const Buffer& buffer, size_t count);
 
-    Position cursor_{}; //Buffer中的光标位置
-    Viewport viewport_{}; //正文可见区域及其滚动偏移
-    size_t desired_column_{0}; //上下移动时希望保持的显示列,经过短行时也保留这个目标
+    void SetViewportTop(const Buffer& buffer, size_t top);
+    void ResetViewport();
+
+private:
+    Position cursor_{};
+    Viewport viewport_{};
+    size_t desired_column_{0};
+    size_t gutter_width_{0};
 };
 
-} // namespace sjtu
+}
 
-#endif // MINIVIM_WINDOW_HPP
+#endif

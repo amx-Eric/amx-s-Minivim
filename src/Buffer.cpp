@@ -1,60 +1,77 @@
-#include <fstream>
-
 #include "Buffer.hpp"
+
+#include <fstream>
+#include <iterator>
+#include <stdexcept>
 
 namespace sjtu {
 
-Buffer::Buffer(const std::filesystem::path& path){
-    path_ = path;
-
-    if (path.empty()) {
-        lines_.emplace_back("");
-        return;
+Buffer::Buffer(const std::filesystem::path& path) : path_(path) {
+    lines_ = {std::string()};
+    style_ = TrailingStyle::EmptyZero;
+    if (!path_.empty()) {
+        std::ifstream input(path_, std::ios::binary);
+        if (input) {
+            std::string content((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+            if (!content.empty()) {
+                bool ends_with_newline = content.back() == '\n';
+                style_ = ends_with_newline ? TrailingStyle::Normal : TrailingStyle::NoFinalNewline;
+                lines_.clear();
+                std::string current;
+                for (char ch : content) {
+                    if (ch == '\n') {
+                        lines_.push_back(current);
+                        current.clear();
+                    } else {
+                        current.push_back(ch);
+                    }
+                }
+                if (!ends_with_newline) {
+                    lines_.push_back(current);
+                }
+                if (lines_.empty()) {
+                    lines_.push_back(std::string());
+                }
+            }
+        }
     }
-
-    std::ifstream file(path);
-    if (!file) {
-        lines_.emplace_back("");
-        return;
-    }
-    
-    std::string line;
-    while (std::getline(file, line)) {
-        lines_.push_back(line);
-    }
-
-    if (lines_.empty()) {
-        lines_.emplace_back("");
-    }
-    //从path指向的文件构造Buffer,你需要打开文件并且把文件内容填充进Buffer,并正确初始化一些状态.
-    //注意path可能为空的边界情况
+    ResetHistory();
 }
 
-Buffer::Buffer(std::vector<std::string> lines, std::filesystem::path path) {
-    lines_ = lines;
-    path_ = path;
-    if (lines_.empty()) {
-        lines_.emplace_back("");
-    }
+void Buffer::ResetHistory() {
+    history_.clear();
+    history_.push_back(BufferState{lines_, Position{}, style_, 0});
+    index_ = 0;
+    saved_id_ = 0;
+    next_id_ = 1;
+    modified_ = false;
 }
 
-std::size_t Buffer::GetLineCount() const {
+size_t Buffer::GetLineCount() const {
     return lines_.size();
 }
 
-const std::string& Buffer::GetLineAt(std::size_t row) const {
-    if (row >= lines_.size()) {
-        throw std::out_of_range("Row index out of range");
-    }
-    return lines_[row];
+const std::string& Buffer::GetLineAt(size_t row) const {
+    return lines_.at(row);
 }
 
+std::vector<std::string>& Buffer::Lines() {
+    return lines_;
+}
+
+const std::vector<std::string>& Buffer::Lines() const {
+    return lines_;
+}
+
+const std::filesystem::path& Buffer::GetPath() const {
+    return path_;
+}
+
+bool Buffer::HasPath() const {
+    return !path_.empty();
+}
 
 std::string Buffer::GetDisplayName() const {
-    //返回文件名,若是新文件,返回"[No Name]"
-    if (path_.empty()) {
-        return "[No Name]";
-    }
     return path_.filename().string();
 }
 
@@ -62,84 +79,178 @@ bool Buffer::IsModified() const {
     return modified_;
 }
 
-void Buffer::InsertCharacter(std::size_t row, std::size_t column, char value) {
-    //在第row行第col列插入一个value, 注意越界检查
-    if (row >= lines_.size()) {
-        throw std::out_of_range("Row index out of range");
+void Buffer::InsertCharacter(size_t row, size_t column, char value) {
+    auto& line = lines_.at(row);
+    if (column > line.size()) {
+        column = line.size();
     }
-    if (column > lines_[row].size()) {
-        throw std::out_of_range("Column index out of range");
-    }
-    lines_[row].insert(lines_[row].begin() + column, value);
+    line.insert(line.begin() + static_cast<std::ptrdiff_t>(column), value);
     modified_ = true;
 }
 
-void Buffer::EraseCharacter(std::size_t row, std::size_t column) {
-    if (row >= lines_.size()) {
-        throw std::out_of_range("Row index out of range");
+void Buffer::EraseCharacter(size_t row, size_t column) {
+    auto& line = lines_.at(row);
+    if (column < line.size()) {
+        line.erase(line.begin() + static_cast<std::ptrdiff_t>(column));
+        modified_ = true;
     }
-    if (column >= lines_[row].size()) {
-        throw std::out_of_range("Column index out of range");
+}
+
+void Buffer::SplitLine(size_t row, size_t column) {
+    auto& line = lines_.at(row);
+    if (column > line.size()) {
+        column = line.size();
     }
-    lines_[row].erase(lines_[row].begin() + column);
+    std::string suffix = line.substr(column);
+    line.resize(column);
+    lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(row) + 1, std::move(suffix));
     modified_ = true;
 }
 
-void Buffer::SplitLine(std::size_t row, std::size_t column) {
-    //在第row行第col列分割,即在此处敲了回车键
-    if (row >= lines_.size()) {
-        throw std::out_of_range("Row index out of range");
-    }
-    if (column > lines_[row].size()) {
-        throw std::out_of_range("Column index out of range");
-    }
-    std::string new_line = lines_[row].substr(column);
-    lines_[row].resize(column);
-    lines_.insert(lines_.begin() + row + 1, new_line);
-    modified_ = true;
-}
-
-void Buffer::JoinLine(std::size_t row) {
-    //把第row + 1行合并进第row行
+void Buffer::JoinLine(size_t row) {
     if (row + 1 >= lines_.size()) {
-        throw std::out_of_range("Row index out of range");
+        return;
     }
     lines_[row] += lines_[row + 1];
-    lines_.erase(lines_.begin() + row + 1);
+    lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(row) + 1);
     modified_ = true;
+}
+
+void Buffer::WriteToPath(const std::filesystem::path& path) const {
+    std::ofstream output(path, std::ios::binary | std::ios::trunc);
+    if (!output) {
+        throw std::runtime_error("Failed to open file for writing");
+    }
+    if (style_ == TrailingStyle::EmptyZero && lines_.size() == 1 && lines_[0].empty()) {
+        output.close();
+        if (!output) {
+            throw std::runtime_error("Failed to write file");
+        }
+        return;
+    }
+    if (style_ == TrailingStyle::NoFinalNewline) {
+        for (size_t i = 0; i < lines_.size(); ++i) {
+            if (i > 0) {
+                output.put('\n');
+            }
+            output.write(lines_[i].data(), static_cast<std::streamsize>(lines_[i].size()));
+        }
+    } else {
+        for (const auto& line : lines_) {
+            output.write(line.data(), static_cast<std::streamsize>(line.size()));
+            output.put('\n');
+        }
+    }
+    output.close();
+    if (!output) {
+        throw std::runtime_error("Failed to write file");
+    }
 }
 
 void Buffer::Save() {
-    //把文件内容保存, 直接调用WriteTo方法
     if (path_.empty()) {
         throw std::runtime_error("No file path for saving");
     }
-    WriteTo(path_);
-    modified_ = false;
+    WriteToPath(path_);
+    MarkSavedCurrent();
 }
 
 void Buffer::SaveAs(const std::filesystem::path& path) {
+    WriteToPath(path);
     path_ = path;
-    WriteTo(path_);
+    MarkSavedCurrent();
+}
+
+void Buffer::LoadFile(const std::filesystem::path& path) {
+    path_ = path;
+    lines_ = {std::string()};
+    style_ = TrailingStyle::EmptyZero;
+    if (!path_.empty()) {
+        std::ifstream input(path_, std::ios::binary);
+        if (input) {
+            std::string content((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
+            if (!content.empty()) {
+                bool ends_with_newline = content.back() == '\n';
+                style_ = ends_with_newline ? TrailingStyle::Normal : TrailingStyle::NoFinalNewline;
+                lines_.clear();
+                std::string current;
+                for (char ch : content) {
+                    if (ch == '\n') {
+                        lines_.push_back(current);
+                        current.clear();
+                    } else {
+                        current.push_back(ch);
+                    }
+                }
+                if (!ends_with_newline) {
+                    lines_.push_back(current);
+                }
+                if (lines_.empty()) {
+                    lines_.push_back(std::string());
+                }
+            }
+        }
+    }
+    ResetHistory();
+}
+
+void Buffer::SetPath(const std::filesystem::path& path) {
+    path_ = path;
+}
+
+void Buffer::MarkSavedCurrent() {
+    saved_id_ = GetCurrentId();
     modified_ = false;
 }
 
-
-void Buffer::WriteTo(const std::filesystem::path& path) const {
-   //实际将缓冲区中的内容写入path指向的文件中
-   std::ofstream file(path);
-    if (!file) {
-         throw std::runtime_error("Failed to open file for writing");
-    }
-
-    // If unmodified and buffer is just one empty line, write empty file
-    if (!modified_ && lines_.size() == 1 && lines_[0].empty()) {
-        return;
-    }
-
-    for (const auto& line : lines_) {
-        file << line << '\n';
-    }
+size_t Buffer::GetCurrentId() const {
+    return history_[index_].id;
 }
 
-} // namespace sjtu
+bool Buffer::PushEdit(Position restore, TrailingStyle style) {
+    if (index_ + 1 < history_.size()) {
+        history_.resize(index_ + 1);
+    }
+    BufferState state{lines_, restore, style, next_id_++};
+    history_.push_back(std::move(state));
+    index_ = history_.size() - 1;
+    style_ = history_[index_].style;
+    modified_ = history_[index_].id != saved_id_;
+    return modified_;
+}
+
+void Buffer::MarkDirty() {
+    modified_ = true;
+}
+
+std::optional<Position> Buffer::Undo(size_t count) {
+    if (count == 0 || index_ == 0) {
+        return std::nullopt;
+    }
+    size_t steps = std::min(count, index_);
+    Position restore = history_[index_ - steps + 1].restore;
+    index_ -= steps;
+    lines_ = history_[index_].lines;
+    style_ = history_[index_].style;
+    modified_ = history_[index_].id != saved_id_;
+    return restore;
+}
+
+std::optional<Position> Buffer::Redo(size_t count) {
+    if (index_ + 1 >= history_.size()) {
+        return std::nullopt;
+    }
+    size_t steps = std::min(count, history_.size() - 1 - index_);
+    index_ += steps;
+    Position restore = history_[index_].restore;
+    lines_ = history_[index_].lines;
+    style_ = history_[index_].style;
+    modified_ = history_[index_].id != saved_id_;
+    return restore;
+}
+
+TrailingStyle Buffer::GetStyle() const {
+    return style_;
+}
+
+}
