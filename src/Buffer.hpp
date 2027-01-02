@@ -56,6 +56,8 @@ public:
     std::optional<Position> Undo(size_t count);
     std::optional<Position> Redo(size_t count);
     TrailingStyle GetStyle() const;
+    size_t GetVersion() const;
+    void TouchVersion();
 
 private:
     void ResetHistory();
@@ -68,6 +70,7 @@ private:
     size_t next_id_{1};
     TrailingStyle style_{TrailingStyle::Normal};
     bool modified_{false};
+    size_t version_{0};
 };
 
 }

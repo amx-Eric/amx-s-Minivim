@@ -71,8 +71,7 @@ Position Window::ClampPosition(const Buffer& buffer, Position position, bool all
 
 void Window::SetCursor(const Buffer& buffer, Position position, bool allow_line_end) {
     cursor_ = ClampPosition(buffer, position, allow_line_end);
-    const auto& line = buffer.GetLineAt(cursor_.row_);
-    desired_column_ = BufferColumnToRenderColumn(line, cursor_.column_);
+    desired_column_ = CursorVirtualColumn(buffer);
 }
 
 void Window::SetCursorKeepColumn(const Buffer& buffer, Position position, bool allow_line_end) {
@@ -102,6 +101,32 @@ size_t Window::GetGutterWidth() const {
 
 size_t Window::TextColumns() const {
     return std::max<size_t>(1, viewport_.columns_ - std::min(viewport_.columns_, gutter_width_));
+}
+
+void Window::SetCursorContext(bool insert, std::optional<Position> anchor) {
+    insert_context_ = insert;
+    anchor_context_ = anchor;
+}
+
+void Window::InvalidateVirtualColumn() {
+    vcol_valid_ = false;
+}
+
+size_t Window::CursorVirtualColumn(const Buffer& buffer) const {
+    if (vcol_valid_ && PositionEqual(vcol_position_, cursor_) && vcol_version_ == buffer.GetVersion()) {
+        return vcol_;
+    }
+    const auto& line = buffer.GetLineAt(cursor_.row_);
+    size_t column = BufferColumnToRenderColumn(line, cursor_.column_);
+    const bool before_anchor = anchor_context_.has_value() && !PositionLess(*anchor_context_, cursor_);
+    if (cursor_.column_ < line.size() && line[cursor_.column_] == '	' && !insert_context_ && !before_anchor) {
+        column = BufferColumnToRenderColumn(line, cursor_.column_ + 1) - 1;
+    }
+    vcol_valid_ = true;
+    vcol_position_ = cursor_;
+    vcol_version_ = buffer.GetVersion();
+    vcol_ = column;
+    return column;
 }
 
 size_t Window::GetDesiredColumn() const {
@@ -134,7 +159,7 @@ void Window::MoveLeft(const Buffer& buffer, size_t count) {
         return;
     }
     cursor_.column_ = next_column;
-    desired_column_ = BufferColumnToRenderColumn(line, cursor_.column_);
+    desired_column_ = CursorVirtualColumn(buffer);
 }
 
 void Window::MoveRight(const Buffer& buffer, size_t count) {
@@ -152,7 +177,7 @@ void Window::MoveRight(const Buffer& buffer, size_t count) {
         return;
     }
     cursor_.column_ = next_column;
-    desired_column_ = BufferColumnToRenderColumn(line, cursor_.column_);
+    desired_column_ = CursorVirtualColumn(buffer);
 }
 
 bool Window::MoveUp(const Buffer& buffer, size_t count) {

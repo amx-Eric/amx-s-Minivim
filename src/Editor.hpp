@@ -81,6 +81,7 @@ private:
     };
 
     void RefreshScreen();
+    void SyncCursorContext();
     void ProcessKey(KeyEvent key, bool capture_enabled = true);
 
     void HandleInsert(KeyEvent key);
@@ -137,7 +138,8 @@ private:
 
     void EnterInsert(Position position, bool allow_line_end, bool initial_effective, Position restore_position,
                      std::vector<KeyEvent> repeat_prefix, size_t repeat_count, bool repeat_has_count,
-                     size_t replay_count, bool visual_flag, bool visual_line, size_t visual_size, char visual_op);
+                     size_t replay_count, bool visual_flag, bool visual_line, size_t visual_size, char visual_op,
+                     std::vector<std::string> original_lines);
 
     std::string ExtractText(Position start, Position end) const;
     std::vector<std::string> SplitTextLines(const std::string& text) const;
@@ -228,6 +230,7 @@ private:
     bool insert_visual_line_{false};
     size_t insert_visual_size_{0};
     char insert_visual_op_{0};
+    std::vector<std::string> insert_original_lines_{};
 
     bool show_number_{false};
     bool show_relativenumber_{false};

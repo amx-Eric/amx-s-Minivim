@@ -162,6 +162,14 @@ bool Editor::IsRunning() const noexcept {
     return running_;
 }
 
+void Editor::SyncCursorContext() {
+    std::optional<Position> anchor;
+    if (mode_ == Mode::Visual) {
+        anchor = visual_anchor_;
+    }
+    window_.SetCursorContext(mode_ == Mode::Insert, anchor);
+}
+
 void Editor::RefreshScreen() {
     auto screen_size = terminal_.GetScreenSize();
     window_.Resize(screen_size);
@@ -169,6 +177,7 @@ void Editor::RefreshScreen() {
                                        show_number_, show_relativenumber_);
     window_.SetGutterWidth(gutter);
     window_.EnsureCursorVisible(buffer_);
+    SyncCursorContext();
 
     RenderState state;
     state.mode_ = mode_;
@@ -186,6 +195,7 @@ void Editor::RefreshScreen() {
 }
 
 void Editor::ProcessKey(KeyEvent key, bool capture_enabled) {
+    SyncCursorContext();
     if (key.IsControl('q') && mode_ != Mode::Search) {
         running_ = false;
         return;
@@ -316,6 +326,7 @@ void Editor::ExecuteCommand(const Command& command) {
             mode_ = Mode::Normal;
             normal_parser_.Reset();
             normal_parser_.SetVisual(false);
+            SyncCursorContext();
             window_.SetCursor(buffer_, window_.GetCursor(), false);
         }
         return;
@@ -710,7 +721,7 @@ void Editor::ExecuteOperatorRange(const Command& command, const EditRange& range
     if (command.op_ == Operator::Change) {
         if (!range.linewise_ && !PositionLess(range.start_, range.end_)) {
             EnterInsert(range.start_, true, false, cursor, command.keys_, command.count_, command.has_count_, 1,
-                        false, false, 0, 0);
+                        false, false, 0, 0, buffer_.Lines());
             return;
         }
         Position restore;
@@ -780,6 +791,7 @@ void Editor::ApplyRangeChange(const EditRange& range, Position restore, const Co
     if (!range.ok_) {
         return;
     }
+    std::vector<std::string> original_lines = buffer_.Lines();
     if (!range.linewise_) {
         bool nonempty = PositionLess(range.start_, range.end_);
         Position insert_position = range.start_;
@@ -791,7 +803,7 @@ void Editor::ApplyRangeChange(const EditRange& range, Position restore, const Co
             DeleteCharRange(range.start_, range.end_);
         }
         EnterInsert(insert_position, true, nonempty, restore, command.keys_, command.count_, command.has_count_, 1,
-                    visual_restore, visual_line, visual_size, visual_op);
+                    visual_restore, visual_line, visual_size, visual_op, std::move(original_lines));
         return;
     }
     size_t first = range.start_.row_;
@@ -814,7 +826,7 @@ void Editor::ApplyRangeChange(const EditRange& range, Position restore, const Co
     lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(first), std::string());
     AdjustMarksInsertLines(first, 1);
     EnterInsert(Position{first, 0}, true, true, restore, command.keys_, command.count_, command.has_count_, 1,
-                visual_restore, visual_line, visual_size, visual_op);
+                visual_restore, visual_line, visual_size, visual_op, std::move(original_lines));
 }
 
 void Editor::ApplyShift(const EditRange& range, bool right, const Command& command) {
@@ -890,11 +902,14 @@ void Editor::ApplyShift(const EditRange& range, bool right, const Command& comma
 
 void Editor::EnterInsert(Position position, bool allow_line_end, bool initial_effective, Position restore_position,
                          std::vector<KeyEvent> repeat_prefix, size_t repeat_count, bool repeat_has_count,
-                         size_t replay_count, bool visual_flag, bool visual_line, size_t visual_size, char visual_op) {
+                         size_t replay_count, bool visual_flag, bool visual_line, size_t visual_size, char visual_op,
+                         std::vector<std::string> original_lines) {
     mode_ = Mode::Insert;
     message_.clear();
     normal_parser_.Reset();
     normal_parser_.SetVisual(false);
+    SyncCursorContext();
+    window_.InvalidateVirtualColumn();
     window_.SetCursor(buffer_, position, allow_line_end);
     insert_effective_ = initial_effective;
     insert_keys_.clear();
@@ -907,10 +922,12 @@ void Editor::EnterInsert(Position position, bool allow_line_end, bool initial_ef
     insert_visual_line_ = visual_line;
     insert_visual_size_ = visual_size;
     insert_visual_op_ = visual_op;
+    insert_original_lines_ = std::move(original_lines);
 }
 
 void Editor::ExecuteInsertCommand(const Command& command) {
     Position cursor = window_.GetCursor();
+    std::vector<std::string> original_lines = buffer_.Lines();
     const auto& line = buffer_.GetLineAt(cursor.row_);
     Position insert_position = cursor;
     Position restore = cursor;
@@ -937,6 +954,7 @@ void Editor::ExecuteInsertCommand(const Command& command) {
         UpdateLineSnapshotCustom(new_row, std::string(), 0);
         auto& lines = buffer_.Lines();
         lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(new_row), std::string());
+        buffer_.TouchVersion();
         AdjustMarksInsertLines(new_row, 1);
         insert_position = Position{new_row, 0};
         restore = cursor;
@@ -945,13 +963,14 @@ void Editor::ExecuteInsertCommand(const Command& command) {
         UpdateLineSnapshotCustom(cursor.row_, std::string(), 0);
         auto& lines = buffer_.Lines();
         lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(cursor.row_), std::string());
+        buffer_.TouchVersion();
         AdjustMarksInsertLines(cursor.row_, 1);
         insert_position = Position{cursor.row_, 0};
         restore = cursor;
         initial_effective = true;
     }
     EnterInsert(insert_position, true, initial_effective, restore, command.keys_, command.count_, command.has_count_,
-                command.count_, false, false, 0, 0);
+                command.count_, false, false, 0, 0, std::move(original_lines));
 }
 
 void Editor::HandleInsert(KeyEvent key) {
@@ -978,6 +997,7 @@ bool Editor::ApplyInsertKey(KeyEvent key, bool record_key, bool replaying) {
         std::string suffix = line.substr(column);
         line.resize(column);
         lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(row) + 1, suffix);
+        buffer_.TouchVersion();
         AdjustMarksSplit(row, column, old_length);
         window_.SetCursor(buffer_, Position{row + 1, 0}, true);
         insert_effective_ = true;
@@ -993,6 +1013,7 @@ bool Editor::ApplyInsertKey(KeyEvent key, bool record_key, bool replaying) {
                     insert_keys_.push_back(key);
                 }
                 line.erase(column - 1, 1);
+                buffer_.TouchVersion();
                 window_.SetCursor(buffer_, Position{row, column - 1}, true);
                 insert_effective_ = true;
                 return true;
@@ -1008,6 +1029,7 @@ bool Editor::ApplyInsertKey(KeyEvent key, bool record_key, bool replaying) {
             auto& lines = buffer_.Lines();
             lines[merge_row] += lines[row];
             lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(row));
+            buffer_.TouchVersion();
             window_.SetCursor(buffer_, Position{merge_row, old_length}, true);
             insert_effective_ = true;
             return true;
@@ -1024,6 +1046,7 @@ bool Editor::ApplyInsertKey(KeyEvent key, bool record_key, bool replaying) {
             }
             UpdateLineSnapshot(row);
             buffer_.Lines()[row].erase(column, 1);
+            buffer_.TouchVersion();
             window_.SetCursor(buffer_, Position{row, column}, true);
             insert_effective_ = true;
             return true;
@@ -1037,6 +1060,7 @@ bool Editor::ApplyInsertKey(KeyEvent key, bool record_key, bool replaying) {
             auto& lines = buffer_.Lines();
             lines[row] += lines[row + 1];
             lines.erase(lines.begin() + static_cast<std::ptrdiff_t>(row + 1));
+            buffer_.TouchVersion();
             window_.SetCursor(buffer_, Position{row, column}, true);
             insert_effective_ = true;
             return true;
@@ -1053,6 +1077,7 @@ bool Editor::ApplyInsertKey(KeyEvent key, bool record_key, bool replaying) {
             auto& line = buffer_.Lines()[row];
             size_t column = std::min(cursor.column_, line.size());
             line.insert(line.begin() + static_cast<std::ptrdiff_t>(column), value);
+            buffer_.TouchVersion();
             window_.SetCursor(buffer_, Position{row, column + 1}, true);
             insert_effective_ = true;
             return true;
@@ -1073,18 +1098,21 @@ void Editor::LeaveInsert() {
     if (cursor.column_ > 0) {
         cursor.column_--;
     }
-    window_.SetCursor(buffer_, cursor, false);
     mode_ = Mode::Normal;
     normal_parser_.Reset();
     normal_parser_.SetVisual(false);
+    SyncCursorContext();
+    window_.InvalidateVirtualColumn();
+    window_.SetCursor(buffer_, cursor, false);
     if (insert_effective_) {
         CommitEdit(insert_restore_position_, TrailingStyle::Normal);
     }
+    bool net_changed = insert_original_lines_ != buffer_.Lines();
     if (insert_visual_) {
-        if (insert_effective_) {
+        if (insert_effective_ && net_changed) {
             UpdateRepeatVisual(insert_visual_line_, insert_visual_size_, insert_visual_op_, insert_keys_);
         }
-    } else if (insert_effective_) {
+    } else if (insert_effective_ && net_changed) {
         std::vector<KeyEvent> keys = insert_repeat_prefix_;
         for (const auto& key : insert_keys_) {
             keys.push_back(key);
@@ -1102,6 +1130,7 @@ void Editor::LeaveInsert() {
     insert_visual_line_ = false;
     insert_visual_size_ = 0;
     insert_visual_op_ = 0;
+    insert_original_lines_.clear();
 }
 
 void Editor::ExecuteDeleteChar(const Command& command) {
@@ -1186,7 +1215,7 @@ void Editor::ExecuteDeleteToEnd(const Command& command, bool change) {
     if (!PositionLess(range.start_, range.end_)) {
         if (change) {
             EnterInsert(cursor, true, false, cursor, command.keys_, command.count_, command.has_count_, 1,
-                        false, false, 0, 0);
+                        false, false, 0, 0, buffer_.Lines());
         }
         return;
     }
@@ -1488,6 +1517,7 @@ void Editor::ReplayVisualRepeat(const RepeatRecord& record) {
         normal_parser_.Reset();
         normal_parser_.SetVisual(true);
         visual_anchor_ = start;
+        SyncCursorContext();
         window_.SetCursor(buffer_, active, true);
         Command fake;
         fake.kind_ = CommandKind::VisualOperator;
@@ -1537,7 +1567,7 @@ void Editor::ExecuteUndo(size_t count) {
     auto restore = buffer_.Undo(count == 0 ? 1 : count);
     if (!restore.has_value()) {
         Position cursor = window_.GetCursor();
-        window_.SetDesiredColumn(BufferColumnToRenderColumn(buffer_.GetLineAt(cursor.row_), cursor.column_));
+        window_.SetDesiredColumn(window_.CursorVirtualColumn(buffer_));
         return;
     }
     RestoreMarksForCurrent();
@@ -1551,7 +1581,7 @@ void Editor::ExecuteRedo(size_t count) {
     auto restore = buffer_.Redo(count == 0 ? 1 : count);
     if (!restore.has_value()) {
         Position cursor = window_.GetCursor();
-        window_.SetDesiredColumn(BufferColumnToRenderColumn(buffer_.GetLineAt(cursor.row_), cursor.column_));
+        window_.SetDesiredColumn(window_.CursorVirtualColumn(buffer_));
         return;
     }
     RestoreMarksForCurrent();
@@ -1561,7 +1591,7 @@ void Editor::ExecuteRedo(size_t count) {
 void Editor::ExecuteUndoLine() {
     if (!line_snapshot_.valid_) {
         Position cursor = window_.GetCursor();
-        window_.SetDesiredColumn(BufferColumnToRenderColumn(buffer_.GetLineAt(cursor.row_), cursor.column_));
+        window_.SetDesiredColumn(window_.CursorVirtualColumn(buffer_));
         return;
     }
     if (macro_playback_active_) {
@@ -1720,6 +1750,7 @@ void Editor::ExecuteVisualToggle(const Command& command) {
         visual_anchor_ = start;
         normal_parser_.Reset();
         normal_parser_.SetVisual(true);
+        SyncCursorContext();
         if (active.row_ != start.row_ || active.column_ != start.column_) {
             if (linewise && command.has_count_) {
                 window_.SetCursorAndDesired(buffer_, active, window_.GetDesiredColumn(), true);
@@ -1735,20 +1766,24 @@ void Editor::ExecuteVisualToggle(const Command& command) {
         mode_ = Mode::Normal;
         normal_parser_.Reset();
         normal_parser_.SetVisual(false);
-        window_.SetCursor(buffer_, window_.GetCursor(), false);
+        SyncCursorContext();
+        window_.SetCursorKeepColumn(buffer_, window_.GetCursor(), false);
     } else if (!currently_line && requested == 'V') {
         mode_ = Mode::VisualLine;
         normal_parser_.Reset();
         normal_parser_.SetVisual(true);
+        SyncCursorContext();
     } else if (currently_line && requested == 'v') {
         mode_ = Mode::Visual;
         normal_parser_.Reset();
         normal_parser_.SetVisual(true);
+        SyncCursorContext();
     } else if (currently_line && requested == 'V') {
         mode_ = Mode::Normal;
         normal_parser_.Reset();
         normal_parser_.SetVisual(false);
-        window_.SetCursor(buffer_, window_.GetCursor(), false);
+        SyncCursorContext();
+        window_.SetCursorKeepColumn(buffer_, window_.GetCursor(), false);
         return;
     }
 }
@@ -1803,6 +1838,10 @@ void Editor::ApplyVisualSelectionOperator(char op, bool linewise, Position ancho
     VisualSelection selection = BuildVisualSelection(linewise, anchor, active);
     size_t visual_size = selection.linewise_ ? (selection.end_row_ - selection.start_row_ + 1) : selection.char_count_;
     UpdateLastVisual(linewise, visual_size);
+    mode_ = Mode::Normal;
+    normal_parser_.Reset();
+    normal_parser_.SetVisual(false);
+    SyncCursorContext();
     Position selection_cursor = selection.start_;
     if (linewise && active.row_ < anchor.row_) {
         selection_cursor = active;
@@ -1856,6 +1895,7 @@ void Editor::ApplyVisualSelectionOperator(char op, bool linewise, Position ancho
     }
 
     if (op == 'c') {
+        std::vector<std::string> original_lines = buffer_.Lines();
         if (selection.linewise_) {
             size_t first = selection.start_row_;
             size_t last = selection.end_row_;
@@ -1872,7 +1912,8 @@ void Editor::ApplyVisualSelectionOperator(char op, bool linewise, Position ancho
                         lines.begin() + static_cast<std::ptrdiff_t>(last + 1));
             lines.insert(lines.begin() + static_cast<std::ptrdiff_t>(first), std::string());
             AdjustMarksInsertLines(first, 1);
-            EnterInsert(Position{first, 0}, true, true, Position{first, 0}, {}, 1, false, 1, true, true, visual_size, 'c');
+            EnterInsert(Position{first, 0}, true, true, Position{first, 0}, {}, 1, false, 1, true, true, visual_size, 'c',
+                        std::move(original_lines));
         } else {
             bool nonempty = PositionLess(selection.start_, selection.end_exclusive_);
             if (nonempty) {
@@ -1882,7 +1923,8 @@ void Editor::ApplyVisualSelectionOperator(char op, bool linewise, Position ancho
                 AdjustMarksCharDeleteRange(selection.start_, selection.end_exclusive_);
                 DeleteCharRange(selection.start_, selection.end_exclusive_);
             }
-            EnterInsert(selection.start_, true, nonempty, selection.start_, {}, 1, false, 1, true, false, visual_size, 'c');
+            EnterInsert(selection.start_, true, nonempty, selection.start_, {}, 1, false, 1, true, false, visual_size, 'c',
+                        std::move(original_lines));
         }
         return;
     }
@@ -2419,6 +2461,7 @@ void Editor::SetupVisualFromCursor(bool linewise, size_t size) {
     visual_anchor_ = start;
     normal_parser_.Reset();
     normal_parser_.SetVisual(true);
+    SyncCursorContext();
     window_.SetCursor(buffer_, active, false);
 }
 
@@ -2487,6 +2530,16 @@ void Editor::ExecuteCommandLine() {
         }
         return false;
     };
+    bool edit_command = is_one_of(base, {"e", "ed", "edi", "edit"});
+    bool quoted = argument.size() >= 2 &&
+                  ((argument.front() == '"' && argument.back() == '"') ||
+                   (argument.front() == '\'' && argument.back() == '\''));
+    if (quoted) {
+        argument = argument.substr(1, argument.size() - 2);
+    } else if (argument.find_first_of(" \t") != std::string::npos) {
+        message_ = "E172: Only one file name allowed";
+        return;
+    }
     if (base == "wq") {
         if (HandleWriteCommand(argument)) {
             running_ = false;
@@ -2509,7 +2562,7 @@ void Editor::ExecuteCommandLine() {
         running_ = false;
         return;
     }
-    if (is_one_of(base, {"e", "ed", "edi", "edit"})) {
+    if (edit_command) {
         HandleEditCommand(argument, force);
         return;
     }
@@ -2580,6 +2633,8 @@ bool Editor::HandleEditCommand(const std::string& argument, bool force) {
     normal_parser_.Reset();
     normal_parser_.SetVisual(false);
     mode_ = Mode::Normal;
+    SyncCursorContext();
+    window_.InvalidateVirtualColumn();
     window_.ResetViewport();
     window_.SetCursor(buffer_, Position{0, 0}, false);
     search_input_.clear();
@@ -2594,29 +2649,21 @@ bool Editor::HandleEditCommand(const std::string& argument, bool force) {
 }
 
 void Editor::HandleSetCommand(const std::string& argument) {
-    size_t index = 0;
-    while (index < argument.size()) {
-        while (index < argument.size() && (argument[index] == ' ' || argument[index] == '\t')) {
-            ++index;
-        }
-        if (index >= argument.size()) {
-            break;
-        }
-        size_t end = index;
-        while (end < argument.size() && argument[end] != ' ' && argument[end] != '\t') {
-            ++end;
-        }
-        std::string token = argument.substr(index, end - index);
-        index = end;
-        if (token == "nu" || token == "number") {
-            show_number_ = true;
-        } else if (token == "nonu" || token == "nonumber") {
-            show_number_ = false;
-        } else if (token == "rnu" || token == "relativenumber") {
-            show_relativenumber_ = true;
-        } else if (token == "nornu" || token == "norelativenumber") {
-            show_relativenumber_ = false;
-        }
+    if (argument == "nu" || argument == "number") {
+        show_number_ = true;
+    } else if (argument == "nonu" || argument == "nonumber") {
+        show_number_ = false;
+    } else if (argument == "rnu" || argument == "relativenumber") {
+        show_relativenumber_ = true;
+    } else if (argument == "nornu" || argument == "norelativenumber") {
+        show_relativenumber_ = false;
+    } else {
+        message_ = "E518: Unknown option: " + argument;
+        return;
+    }
+    if (window_.GetDesiredColumn() != static_cast<size_t>(-1)) {
+        window_.InvalidateVirtualColumn();
+        window_.SetDesiredColumn(window_.CursorVirtualColumn(buffer_));
     }
 }
 
@@ -2915,6 +2962,7 @@ void Editor::CommitEdit(Position restore, TrailingStyle style) {
             group_style_ = style;
         }
         buffer_.MarkDirty();
+        buffer_.TouchVersion();
         return;
     }
     buffer_.PushEdit(restore, style);

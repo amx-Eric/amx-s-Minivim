@@ -2,6 +2,7 @@
 #define MINIVIM_WINDOW_HPP
 
 #include <cstddef>
+#include <optional>
 
 #include "Buffer.hpp"
 #include "Types.hpp"
@@ -24,6 +25,10 @@ public:
     size_t GetGutterWidth() const;
     size_t TextColumns() const;
 
+    void SetCursorContext(bool insert, std::optional<Position> anchor);
+    void InvalidateVirtualColumn();
+    size_t CursorVirtualColumn(const Buffer& buffer) const;
+
     size_t GetDesiredColumn() const;
     void SetDesiredColumn(size_t desired_column);
 
@@ -43,6 +48,12 @@ private:
     Viewport viewport_{};
     size_t desired_column_{0};
     size_t gutter_width_{0};
+    bool insert_context_{false};
+    std::optional<Position> anchor_context_;
+    mutable bool vcol_valid_{false};
+    mutable Position vcol_position_{};
+    mutable size_t vcol_version_{0};
+    mutable size_t vcol_{0};
 };
 
 }
