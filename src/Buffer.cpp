@@ -86,6 +86,7 @@ void Buffer::InsertCharacter(size_t row, size_t column, char value) {
     }
     line.insert(line.begin() + static_cast<std::ptrdiff_t>(column), value);
     modified_ = true;
+    ++version_;
 }
 
 void Buffer::EraseCharacter(size_t row, size_t column) {
@@ -93,6 +94,7 @@ void Buffer::EraseCharacter(size_t row, size_t column) {
     if (column < line.size()) {
         line.erase(line.begin() + static_cast<std::ptrdiff_t>(column));
         modified_ = true;
+        ++version_;
     }
 }
 
@@ -105,6 +107,7 @@ void Buffer::SplitLine(size_t row, size_t column) {
     line.resize(column);
     lines_.insert(lines_.begin() + static_cast<std::ptrdiff_t>(row) + 1, std::move(suffix));
     modified_ = true;
+    ++version_;
 }
 
 void Buffer::JoinLine(size_t row) {
@@ -114,6 +117,7 @@ void Buffer::JoinLine(size_t row) {
     lines_[row] += lines_[row + 1];
     lines_.erase(lines_.begin() + static_cast<std::ptrdiff_t>(row) + 1);
     modified_ = true;
+    ++version_;
 }
 
 void Buffer::WriteToPath(const std::filesystem::path& path) const {
@@ -192,6 +196,7 @@ void Buffer::LoadFile(const std::filesystem::path& path) {
         }
     }
     ResetHistory();
+    ++version_;
 }
 
 void Buffer::SetPath(const std::filesystem::path& path) {
@@ -216,6 +221,7 @@ bool Buffer::PushEdit(Position restore, TrailingStyle style) {
     index_ = history_.size() - 1;
     style_ = history_[index_].style;
     modified_ = history_[index_].id != saved_id_;
+    ++version_;
     return modified_;
 }
 
@@ -233,6 +239,7 @@ std::optional<Position> Buffer::Undo(size_t count) {
     lines_ = history_[index_].lines;
     style_ = history_[index_].style;
     modified_ = history_[index_].id != saved_id_;
+    ++version_;
     return restore;
 }
 
@@ -246,11 +253,20 @@ std::optional<Position> Buffer::Redo(size_t count) {
     lines_ = history_[index_].lines;
     style_ = history_[index_].style;
     modified_ = history_[index_].id != saved_id_;
+    ++version_;
     return restore;
 }
 
 TrailingStyle Buffer::GetStyle() const {
     return style_;
+}
+
+size_t Buffer::GetVersion() const {
+    return version_;
+}
+
+void Buffer::TouchVersion() {
+    ++version_;
 }
 
 }

@@ -12,8 +12,11 @@ namespace sjtu {
 namespace {
 
 void AppendClearedLine(std::string& frame, std::string_view contents, std::size_t width, bool newline) {
-    frame.append(contents.substr(0, width));
-    frame += "\x1b[K";
+    const auto visible = contents.substr(0, width);
+    frame.append(visible);
+    if (visible.size() < width) {
+        frame += "\x1b[K";
+    }
     if (newline) {
         frame += "\r\n";
     }
@@ -73,39 +76,28 @@ std::string BuildGutter(size_t file_row, size_t line_count, size_t gutter_width,
     return field + " ";
 }
 
-std::string BuildHighlightedText(const std::string& expanded, const std::vector<std::pair<size_t, size_t>>& intervals,
-                                 size_t left, size_t width) {
-    size_t visible_end = std::min(expanded.size(), left + width);
-    if (left >= visible_end) {
-        return std::string();
+constexpr std::string_view kHighlightOn = "\x1b[38;2;0;0;0m\x1b[48;2;240;240;240m";
+constexpr std::string_view kHighlightOff = "\x1b[39;49m";
+
+void AppendHighlightedLine(std::string& frame, const std::string& expanded, const std::vector<bool>& highlight,
+                           std::size_t left, std::size_t width) {
+    std::size_t written = 0;
+    bool on = false;
+    for (std::size_t column = left; column < highlight.size() && written < width; ++column, ++written) {
+        const bool want = highlight[column];
+        if (want != on) {
+            frame += want ? kHighlightOn : kHighlightOff;
+            on = want;
+        }
+        frame += column < expanded.size() ? expanded[column] : ' ';
     }
-    std::string out;
-    size_t current = left;
-    for (const auto& interval : intervals) {
-        size_t start = std::max(interval.first, left);
-        size_t end = std::min(interval.second, visible_end);
-        if (end <= start) {
-            continue;
-        }
-        if (start > current) {
-            out.append(expanded, current, start - current);
-            current = start;
-        }
-        if (start < current) {
-            start = current;
-        }
-        if (end <= current) {
-            continue;
-        }
-        out += "\x1b[30;47m";
-        out.append(expanded, current, end - current);
-        out += "\x1b[0m";
-        current = end;
+    if (on) {
+        frame += kHighlightOff;
     }
-    if (current < visible_end) {
-        out.append(expanded, current, visible_end - current);
+    if (written < width) {
+        frame += "\x1b[K";
     }
-    return out;
+    frame += "\r\n";
 }
 
 }
@@ -134,57 +126,53 @@ std::string Renderer::Render(const Buffer& buffer, const Window& window, const R
             if (buffer_row < line_count) {
                 std::string_view buffer_line = buffer.GetLineAt(buffer_row);
                 std::string expanded = ExpandForDisplay(buffer_line);
-                std::vector<std::pair<size_t, size_t>> intervals;
                 if (visual_mode && state.has_visual_anchor_) {
-                    if (state.mode_ == Mode::VisualLine) {
-                        size_t low = std::min(state.visual_anchor_.row_, cursor.row_);
-                        size_t high = std::max(state.visual_anchor_.row_, cursor.row_);
-                        if (buffer_row >= low && buffer_row <= high && !expanded.empty()) {
-                            intervals.push_back({0, expanded.size()});
-                        }
-                    } else {
-                        Position first = state.visual_anchor_;
-                        Position last = cursor;
-                        if (PositionLess(last, first)) {
-                            std::swap(first, last);
-                        }
-                        if (buffer_row >= first.row_ && buffer_row <= last.row_) {
-                            size_t start_col = (buffer_row == first.row_) ? first.column_ : 0;
-                            size_t end_exclusive;
+                    Position first = state.visual_anchor_;
+                    Position last = cursor;
+                    if (PositionLess(last, first)) {
+                        std::swap(first, last);
+                    }
+                    if (buffer_row >= first.row_ && buffer_row <= last.row_) {
+                        bool linewise = (state.mode_ == Mode::VisualLine);
+                        std::vector<bool> highlight(expanded.size() + 1, false);
+                        size_t from_column = 0;
+                        size_t to_column = buffer_line.size();
+                        if (!linewise) {
+                            if (buffer_row == first.row_) {
+                                from_column = std::min(first.column_, buffer_line.size());
+                            }
                             if (buffer_row == last.row_) {
-                                if (last.column_ < buffer_line.size()) {
-                                    end_exclusive = last.column_ + 1;
-                                } else {
-                                    end_exclusive = buffer_line.size();
-                                }
-                            } else {
-                                end_exclusive = buffer_line.size();
-                            }
-                            start_col = std::min(start_col, buffer_line.size());
-                            end_exclusive = std::min(end_exclusive, buffer_line.size());
-                            if (end_exclusive > start_col) {
-                                size_t start_render = BufferColumnToRenderColumn(buffer_line, start_col);
-                                size_t end_render = BufferColumnToRenderColumn(buffer_line, end_exclusive);
-                                intervals.push_back({start_render, end_render});
+                                to_column = std::min(last.column_, buffer_line.size());
                             }
                         }
+                        for (size_t column = from_column; column <= to_column; ++column) {
+                            size_t from = BufferColumnToRenderColumn(buffer_line, column);
+                            size_t to = column < buffer_line.size()
+                                            ? BufferColumnToRenderColumn(buffer_line, column + 1)
+                                            : from + 1;
+                            for (size_t cell = from; cell < to && cell < highlight.size(); ++cell) {
+                                highlight[cell] = true;
+                            }
+                        }
+                        AppendHighlightedLine(frame, expanded, highlight, viewport.left_, text_width);
+                        continue;
                     }
                 }
-                if (!intervals.empty()) {
-                    frame += BuildHighlightedText(expanded, intervals, viewport.left_, text_width);
-                    frame += "\x1b[K";
-                } else {
-                    std::string visible;
-                    if (viewport.left_ < expanded.size()) {
-                        visible = expanded.substr(viewport.left_, text_width);
-                    }
-                    frame.append(visible);
+                std::string visible;
+                if (viewport.left_ < expanded.size()) {
+                    visible = expanded.substr(viewport.left_, text_width);
+                }
+                frame.append(visible);
+                if (visible.size() < text_width) {
                     frame += "\x1b[K";
                 }
             } else {
                 std::string tilde = "~";
-                frame.append(tilde.substr(0, text_width));
-                frame += "\x1b[K";
+                std::string visible = tilde.substr(0, text_width);
+                frame.append(visible);
+                if (visible.size() < text_width) {
+                    frame += "\x1b[K";
+                }
             }
         }
         frame += "\r\n";
@@ -216,8 +204,7 @@ std::string Renderer::Render(const Buffer& buffer, const Window& window, const R
         cursor_column = 2 + state.search_input_.size();
     } else {
         cursor_row = cursor.row_ - viewport.top_ + 1;
-        const auto& line = buffer.GetLineAt(cursor.row_);
-        size_t render_column = BufferColumnToRenderColumn(line, cursor.column_);
+        size_t render_column = window.CursorVirtualColumn(buffer);
         size_t visible_column = (render_column >= viewport.left_) ? (render_column - viewport.left_) : 0;
         cursor_column = gutter_width + visible_column + 1;
     }
